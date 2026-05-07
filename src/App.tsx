@@ -1,30 +1,4 @@
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ChangeEvent,
-} from "react";
-import {
-  IFCBEAM,
-  IFCBUILDINGELEMENTPROXY,
-  IFCBUILDINGSTOREY,
-  IFCCOLUMN,
-  IFCRELCONTAINEDINSPATIALSTRUCTURE,
-  IFCCURTAINWALL,
-  IFCDOOR,
-  IFCMEMBER,
-  IFCPLATE,
-  IFCPROJECT,
-  IFCROOF,
-  IFCSLAB,
-  IFCSTAIR,
-  IFCWALL,
-  IFCWALLSTANDARDCASE,
-  IFCWINDOW,
-  IfcAPI,
-  type IfcLineObject,
-} from "web-ifc";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
@@ -38,6 +12,51 @@ type ParseResult = {
   storeyNames: string[];
 };
 
+type WorkerGeometryPayload = {
+  geometryId: number;
+  positions: Float32Array;
+  normals: Float32Array | null;
+  indices: Uint32Array;
+  bboxMin: [number, number, number];
+  bboxMax: [number, number, number];
+};
+
+type WorkerPlacementPayload = {
+  geometryId: number;
+  color: [number, number, number, number];
+  matrix: number[];
+};
+
+type WorkerResponse =
+  | {
+      requestId: number;
+      type: "progress";
+      message: string;
+      done?: number;
+      total?: number;
+    }
+  | {
+      requestId: number;
+      type: "open-complete";
+      result: ParseResult;
+      defaultStoreyID: number | null;
+    }
+  | {
+      requestId: number;
+      type: "preview-batch";
+      geometries: WorkerGeometryPayload[];
+      placements: WorkerPlacementPayload[];
+    }
+  | {
+      requestId: number;
+      type: "preview-complete";
+    }
+  | {
+      requestId: number;
+      type: "error";
+      message: string;
+    };
+
 type BuildResult = {
   object: THREE.Object3D;
   bounds: THREE.Box3;
@@ -49,366 +68,130 @@ type InstanceBucket = {
   matrices: THREE.Matrix4[];
 };
 
-const ifcApi = new IfcAPI();
-let initialized = false;
-const wasmPath = "/wasm/";
-const GEOMETRY_BATCH_SIZE = 40;
+const LARGE_FILE_MB = 300;
+const LARGE_FILE_PREVIEW_ELEMENT_LIMIT = 200000;
 const MAX_PIXEL_RATIO = 1.25;
 const INTERACTION_PIXEL_RATIO = 0.75;
-const LARGE_FILE_MB = 300;
-const LARGE_FILE_PREVIEW_ELEMENT_LIMIT = 20000;
-const PREVIEW_GEOMETRY_TYPES = [
-  IFCWALL,
-  IFCWALLSTANDARDCASE,
-  IFCSLAB,
-  IFCCOLUMN,
-  IFCBEAM,
-  IFCROOF,
-  IFCSTAIR,
-  IFCDOOR,
-  IFCWINDOW,
-  IFCCURTAINWALL,
-  IFCMEMBER,
-  IFCPLATE,
-  IFCBUILDINGELEMENTPROXY,
-];
-const DEFAULT_LARGE_FILE_STOREY_COUNT = 1;
-
-async function ensureIfcApiReady() {
-  if (initialized) return;
-  ifcApi.SetWasmPath(wasmPath);
-  await ifcApi.Init();
-  initialized = true;
-}
-
-function getNameFromLine(line: IfcLineObject | null): string | undefined {
-  if (!line || typeof line !== "object") return undefined;
-  const raw = (line as unknown as Record<string, unknown>).Name;
-  if (!raw || typeof raw !== "object") return undefined;
-  const value = (raw as Record<string, unknown>).value;
-  return typeof value === "string" ? value : undefined;
-}
 
 function disposeObject3D(root: THREE.Object3D) {
   const disposedGeometries = new Set<THREE.BufferGeometry>();
   root.traverse((child) => {
     const maybeMesh = child as THREE.Mesh | THREE.InstancedMesh;
-    if (maybeMesh.isMesh) {
-      const geometry = maybeMesh.geometry;
-      if (geometry && !disposedGeometries.has(geometry)) {
-        geometry.dispose();
-        disposedGeometries.add(geometry);
-      }
+    if (!maybeMesh.isMesh) return;
+    const geometry = maybeMesh.geometry;
+    if (geometry && !disposedGeometries.has(geometry)) {
+      geometry.dispose();
+      disposedGeometries.add(geometry);
     }
   });
 }
 
 function disposeMaterialPool(pool: Map<string, THREE.Material>) {
-  for (const material of pool.values()) {
-    material.dispose();
-  }
+  for (const material of pool.values()) material.dispose();
   pool.clear();
 }
 
-function safeDelete(value: unknown) {
-  if (!value || typeof value !== "object") return;
-  const deleter = (value as { delete?: () => void }).delete;
-  if (typeof deleter === "function") {
-    deleter.call(value);
-  }
-}
-
-function createMaterialKey(color: { x: number; y: number; z: number; w: number }) {
+function createMaterialKey(color: [number, number, number, number]) {
   return [
-    color.x.toFixed(3),
-    color.y.toFixed(3),
-    color.z.toFixed(3),
-    color.w.toFixed(3),
+    color[0].toFixed(3),
+    color[1].toFixed(3),
+    color[2].toFixed(3),
+    color[3].toFixed(3),
   ].join("|");
 }
 
 function getOrCreateMaterial(
   materialPool: Map<string, THREE.Material>,
-  color: { x: number; y: number; z: number; w: number },
+  color: [number, number, number, number],
 ) {
   const key = createMaterialKey(color);
   const existing = materialPool.get(key);
   if (existing) return existing;
-
+  const opacity = Math.max(0.03, Math.min(1, color[3]));
+  const transparent = opacity < 0.999;
   const material = new THREE.MeshLambertMaterial({
-    color: new THREE.Color(color.x, color.y, color.z),
-    opacity: Math.max(0.05, Math.min(1, color.w)),
-    transparent: color.w < 1,
-    side: THREE.FrontSide,
+    color: new THREE.Color(color[0], color[1], color[2]),
+    opacity,
+    transparent,
+    // Thin elements (e.g. glazing) are often single planes and need both sides.
+    side: transparent ? THREE.DoubleSide : THREE.FrontSide,
+    // Avoid transparent surfaces incorrectly hiding each other.
+    depthWrite: !transparent,
   });
   materialPool.set(key, material);
   return material;
 }
 
-function createBufferGeometryFromIfc(
-  modelID: number,
-  geometryExpressID: number,
-): THREE.BufferGeometry {
-  const geometry = ifcApi.GetGeometry(modelID, geometryExpressID);
-  try {
-    const vertices = ifcApi.GetVertexArray(
-      geometry.GetVertexData(),
-      geometry.GetVertexDataSize(),
-    );
-    const indices = ifcApi.GetIndexArray(
-      geometry.GetIndexData(),
-      geometry.GetIndexDataSize(),
-    );
-
-    const hasNormals = vertices.length % 6 === 0;
-    const stride = hasNormals ? 6 : 3;
-    const vertexCount = vertices.length / stride;
-    const positions = new Float32Array(vertexCount * 3);
-    const normals = hasNormals ? new Float32Array(vertexCount * 3) : null;
-
-    for (let k = 0; k < vertexCount; k += 1) {
-      const src = k * stride;
-      const dst = k * 3;
-      positions[dst] = vertices[src];
-      positions[dst + 1] = vertices[src + 1];
-      positions[dst + 2] = vertices[src + 2];
-      if (normals) {
-        normals[dst] = vertices[src + 3];
-        normals[dst + 1] = vertices[src + 4];
-        normals[dst + 2] = vertices[src + 5];
-      }
-    }
-
-    const buffer = new THREE.BufferGeometry();
-    buffer.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    buffer.setIndex(new THREE.BufferAttribute(indices, 1));
-    if (normals) {
-      buffer.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
-    } else {
-      buffer.computeVertexNormals();
-    }
-    buffer.computeBoundingBox();
-    return buffer;
-  } finally {
-    safeDelete(geometry);
-  }
-}
-
-function readRefValue(value: unknown): number | null {
-  if (!value || typeof value !== "object") return null;
-  const refValue = (value as Record<string, unknown>).value;
-  return typeof refValue === "number" ? refValue : null;
-}
-
-function getStoreyElementMap(modelID: number): Map<number, Set<number>> {
-  const map = new Map<number, Set<number>>();
-  const relationIDs = ifcApi.GetLineIDsWithType(
-    modelID,
-    IFCRELCONTAINEDINSPATIALSTRUCTURE,
-  );
-
-  for (let i = 0; i < relationIDs.size(); i += 1) {
-    const line = ifcApi.GetLine(modelID, relationIDs.get(i), false);
-    if (!line || typeof line !== "object") continue;
-
-    const related = (line as Record<string, unknown>).RelatedElements;
-    const relatingStructure = (line as Record<string, unknown>).RelatingStructure;
-    const storeyID = readRefValue(relatingStructure);
-    if (!storeyID || !Array.isArray(related)) continue;
-
-    let bucket = map.get(storeyID);
-    if (!bucket) {
-      bucket = new Set<number>();
-      map.set(storeyID, bucket);
-    }
-
-    for (const item of related) {
-      const elementID = readRefValue(item);
-      if (elementID) bucket.add(elementID);
-    }
-  }
-
-  return map;
-}
-
-function collectPreviewExpressIDs(
-  modelID: number,
-  limit: number,
-  allowedElementIDs?: Set<number>,
-): number[] {
-  const selected: number[] = [];
-  const seen = new Set<number>();
-  for (const type of PREVIEW_GEOMETRY_TYPES) {
-    if (selected.length >= limit) break;
-    const ids = ifcApi.GetLineIDsWithType(modelID, type);
-    for (let i = 0; i < ids.size() && selected.length < limit; i += 1) {
-      const id = ids.get(i);
-      if (allowedElementIDs && !allowedElementIDs.has(id)) continue;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      selected.push(id);
-    }
-  }
-  return selected;
-}
-
-function buildModelObject(
-  modelID: number,
+function buildModelFromPayload(
+  geometries: Map<number, WorkerGeometryPayload>,
+  placements: WorkerPlacementPayload[],
   materialPool: Map<string, THREE.Material>,
-  expressIDs: number[] | null,
-  onProgress?: (done: number, total: number) => void,
-): Promise<BuildResult> {
+): BuildResult {
   const group = new THREE.Group();
-  const allMeshes = expressIDs ? null : ifcApi.LoadAllGeometry(modelID);
-  const total = expressIDs ? expressIDs.length : allMeshes?.size() ?? 0;
   const bounds = new THREE.Box3();
-  const transformedBounds = new THREE.Box3();
   const transform = new THREE.Matrix4();
-  const geometryCache = new Map<number, THREE.BufferGeometry>();
-  const instanceBuckets = new Map<string, InstanceBucket>();
+  const transformedBounds = new THREE.Box3();
   let hasBounds = false;
 
-  return new Promise((resolve) => {
-    let meshIndex = 0;
-
-    const processBatch = () => {
-      const batchEnd = Math.min(total, meshIndex + GEOMETRY_BATCH_SIZE);
-
-      for (; meshIndex < batchEnd; meshIndex += 1) {
-        let flatMesh: ReturnType<typeof ifcApi.GetFlatMesh> | null = null;
-        if (expressIDs) {
-          try {
-            flatMesh = ifcApi.GetFlatMesh(modelID, expressIDs[meshIndex]);
-          } catch {
-            flatMesh = null;
-          }
-        } else if (allMeshes) {
-          flatMesh = allMeshes.get(meshIndex);
-        }
-        if (!flatMesh) continue;
-
-        for (let j = 0; j < flatMesh.geometries.size(); j += 1) {
-          const placedGeometry = flatMesh.geometries.get(j);
-          try {
-            let baseGeometry = geometryCache.get(placedGeometry.geometryExpressID);
-            if (!baseGeometry) {
-              baseGeometry = createBufferGeometryFromIfc(
-                modelID,
-                placedGeometry.geometryExpressID,
-              );
-              geometryCache.set(placedGeometry.geometryExpressID, baseGeometry);
-            }
-
-            if (baseGeometry.boundingBox) {
-              transform.fromArray(placedGeometry.flatTransformation);
-              transformedBounds
-                .copy(baseGeometry.boundingBox)
-                .applyMatrix4(transform);
-              bounds.union(transformedBounds);
-              hasBounds = true;
-            }
-
-            const material = getOrCreateMaterial(materialPool, placedGeometry.color);
-            const bucketKey = `${placedGeometry.geometryExpressID}|${createMaterialKey(placedGeometry.color)}`;
-            let bucket = instanceBuckets.get(bucketKey);
-            if (!bucket) {
-              bucket = {
-                geometry: baseGeometry,
-                material,
-                matrices: [],
-              };
-              instanceBuckets.set(bucketKey, bucket);
-            }
-            bucket.matrices.push(new THREE.Matrix4().fromArray(placedGeometry.flatTransformation));
-          } catch {
-            // Skip invalid geometry and continue rendering the rest.
-          }
-        }
-        safeDelete(flatMesh);
-      }
-
-      onProgress?.(meshIndex, total);
-      if (meshIndex < total) {
-        window.requestAnimationFrame(processBatch);
-      } else {
-        for (const bucket of instanceBuckets.values()) {
-          const instanced = new THREE.InstancedMesh(
-            bucket.geometry,
-            bucket.material,
-            bucket.matrices.length,
-          );
-          instanced.matrixAutoUpdate = false;
-          for (let i = 0; i < bucket.matrices.length; i += 1) {
-            instanced.setMatrixAt(i, bucket.matrices[i]);
-          }
-          instanced.instanceMatrix.needsUpdate = true;
-          group.add(instanced);
-        }
-
-        resolve({
-          object: group,
-          bounds: hasBounds
-            ? bounds
-            : new THREE.Box3(
-                new THREE.Vector3(-5, -5, -5),
-                new THREE.Vector3(5, 5, 5),
-              ),
-        });
-      }
-    };
-
-    processBatch();
-  });
-}
-
-async function parseModelStats(file: File): Promise<{
-  modelID: number;
-  result: ParseResult;
-}> {
-  await ensureIfcApiReady();
-  const fileSizeMBValue = file.size / 1024 / 1024;
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const modelID = ifcApi.OpenModel(bytes);
-
-  const projectIDs = ifcApi.GetLineIDsWithType(modelID, IFCPROJECT);
-  const storeyIDs = ifcApi.GetLineIDsWithType(modelID, IFCBUILDINGSTOREY);
-
-  let projectName: string | undefined;
-  if (projectIDs.size() > 0) {
-    const id = projectIDs.get(0);
-    const line = ifcApi.GetLine(modelID, id, false);
-    projectName = getNameFromLine(line);
-  }
-
-  const storeys: Array<{ id: number; name: string }> = [];
-  const storeyNames: string[] = [];
-  for (let i = 0; i < storeyIDs.size(); i += 1) {
-    const id = storeyIDs.get(i);
-    const line = ifcApi.GetLine(modelID, id, false);
-    const name = getNameFromLine(line);
-    if (name) {
-      storeyNames.push(name);
-      storeys.push({ id, name });
+  const geometryCache = new Map<number, THREE.BufferGeometry>();
+  for (const [id, payload] of geometries.entries()) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(payload.positions, 3));
+    geometry.setIndex(new THREE.BufferAttribute(payload.indices, 1));
+    if (payload.normals) {
+      geometry.setAttribute("normal", new THREE.BufferAttribute(payload.normals, 3));
+    } else {
+      geometry.computeVertexNormals();
     }
+    geometry.boundingBox = new THREE.Box3(
+      new THREE.Vector3(...payload.bboxMin),
+      new THREE.Vector3(...payload.bboxMax),
+    );
+    geometryCache.set(id, geometry);
   }
 
-  const maxExpressID = ifcApi.GetMaxExpressID(modelID);
-  const totalEntitiesText =
-    fileSizeMBValue >= LARGE_FILE_MB
-      ? `~${maxExpressID} (estimated)`
-      : ifcApi.GetAllLines(modelID).size().toString();
+  const buckets = new Map<string, InstanceBucket>();
+  for (const placement of placements) {
+    const geometry = geometryCache.get(placement.geometryId);
+    if (!geometry) continue;
+    if (geometry.boundingBox) {
+      transform.fromArray(placement.matrix);
+      transformedBounds.copy(geometry.boundingBox).applyMatrix4(transform);
+      bounds.union(transformedBounds);
+      hasBounds = true;
+    }
+    const material = getOrCreateMaterial(materialPool, placement.color);
+    const bucketKey = `${placement.geometryId}|${createMaterialKey(placement.color)}`;
+    let bucket = buckets.get(bucketKey);
+    if (!bucket) {
+      bucket = { geometry, material, matrices: [] };
+      buckets.set(bucketKey, bucket);
+    }
+    bucket.matrices.push(new THREE.Matrix4().fromArray(placement.matrix));
+  }
+
+  for (const bucket of buckets.values()) {
+    const instanced = new THREE.InstancedMesh(
+      bucket.geometry,
+      bucket.material,
+      bucket.matrices.length,
+    );
+    instanced.matrixAutoUpdate = false;
+    for (let i = 0; i < bucket.matrices.length; i += 1) {
+      instanced.setMatrixAt(i, bucket.matrices[i]);
+    }
+    instanced.instanceMatrix.needsUpdate = true;
+    group.add(instanced);
+  }
 
   return {
-    modelID,
-    result: {
-      fileName: file.name,
-      fileSizeMB: fileSizeMBValue.toFixed(2),
-      fileSizeMBValue,
-      totalEntitiesText,
-      projectName,
-      storeys,
-      storeyNames,
-    },
+    object: group,
+    bounds: hasBounds
+      ? bounds
+      : new THREE.Box3(
+          new THREE.Vector3(-5, -5, -5),
+          new THREE.Vector3(5, 5, 5),
+        ),
   };
 }
 
@@ -419,16 +202,29 @@ export default function App() {
   const [result, setResult] = useState<ParseResult | null>(null);
   const [renderModeText, setRenderModeText] = useState<string | null>(null);
   const [selectedStoreyValue, setSelectedStoreyValue] = useState<string>("all");
+  const [fullModelMode, setFullModelMode] = useState(false);
+
   const previewRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
-  const activeModelRef = useRef<THREE.Object3D | null>(null);
-  const activeModelIDRef = useRef<number | null>(null);
-  const activeMaterialPoolRef = useRef<Map<string, THREE.Material>>(new Map());
-  const storeyElementMapRef = useRef<Map<number, Set<number>> | null>(null);
   const requestRenderRef = useRef<() => void>(() => {});
+  const activeModelRef = useRef<THREE.Object3D | null>(null);
+  const activeMaterialPoolRef = useRef<Map<string, THREE.Material>>(new Map());
+  const workerRef = useRef<Worker | null>(null);
+  const requestIDRef = useRef(1);
+
+  useEffect(() => {
+    workerRef.current = new Worker(new URL("./ifc.worker.ts", import.meta.url), {
+      type: "module",
+    });
+    return () => {
+      workerRef.current?.postMessage({ type: "dispose-model" });
+      workerRef.current?.terminate();
+      workerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const container = previewRef.current;
@@ -436,7 +232,6 @@ export default function App() {
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0xf8fafc);
-
     const camera = new THREE.PerspectiveCamera(
       60,
       container.clientWidth / container.clientHeight,
@@ -487,17 +282,12 @@ export default function App() {
       cameraRef.current.updateProjectionMatrix();
       requestRender();
     };
-
     const onControlStart = () => {
-      if (interactionEndTimer !== null) {
-        window.clearTimeout(interactionEndTimer);
-        interactionEndTimer = null;
-      }
+      if (interactionEndTimer !== null) window.clearTimeout(interactionEndTimer);
       renderer.setPixelRatio(interactionPixelRatio);
       renderer.setSize(container.clientWidth, container.clientHeight, false);
       requestRender();
     };
-
     const onControlEnd = () => {
       interactionEndTimer = window.setTimeout(() => {
         renderer.setPixelRatio(basePixelRatio);
@@ -513,19 +303,10 @@ export default function App() {
     requestRender();
 
     return () => {
-      if (activeModelRef.current) {
-        disposeObject3D(activeModelRef.current);
-      }
+      if (activeModelRef.current) disposeObject3D(activeModelRef.current);
       disposeMaterialPool(activeMaterialPoolRef.current);
-      if (activeModelIDRef.current !== null) {
-        ifcApi.CloseModel(activeModelIDRef.current);
-      }
-      if (scheduledFrame !== null) {
-        window.cancelAnimationFrame(scheduledFrame);
-      }
-      if (interactionEndTimer !== null) {
-        window.clearTimeout(interactionEndTimer);
-      }
+      if (scheduledFrame !== null) window.cancelAnimationFrame(scheduledFrame);
+      if (interactionEndTimer !== null) window.clearTimeout(interactionEndTimer);
       requestRenderRef.current = () => {};
       controls.removeEventListener("start", onControlStart);
       controls.removeEventListener("change", requestRender);
@@ -533,84 +314,124 @@ export default function App() {
       window.removeEventListener("resize", onResize);
       controls.dispose();
       renderer.dispose();
-      if (container.contains(renderer.domElement)) {
-        container.removeChild(renderer.domElement);
-      }
+      if (container.contains(renderer.domElement)) container.removeChild(renderer.domElement);
     };
   }, []);
 
-  const loadIfcToViewport = async (
-    modelID: number,
-    fileSizeMB: number,
-    selectedStoreyIDs: number[] | null,
-  ) => {
-    if (
-      !sceneRef.current ||
-      !cameraRef.current ||
-      !controlsRef.current
-    ) {
-      throw new Error("Preview viewport is not ready");
+  const resetViewportModel = () => {
+    if (activeModelRef.current && sceneRef.current) {
+      sceneRef.current.remove(activeModelRef.current);
+      disposeObject3D(activeModelRef.current);
+      activeModelRef.current = null;
     }
+    disposeMaterialPool(activeMaterialPoolRef.current);
+    requestRenderRef.current();
+  };
 
-    const nextMaterialPool = new Map<string, THREE.Material>();
-    let lastProgressUpdate = 0;
-    let expressIDs: number[] | null = null;
-    if (fileSizeMB >= LARGE_FILE_MB) {
-      setLoadingDetail("Selecting key elements for fast preview...");
-      if (!storeyElementMapRef.current) {
-        setLoadingDetail("Mapping elements by storey...");
-        storeyElementMapRef.current = getStoreyElementMap(modelID);
-      }
-      let allowedElementIDs: Set<number> | undefined;
-      if (selectedStoreyIDs && selectedStoreyIDs.length > 0) {
-        allowedElementIDs = new Set<number>();
-        for (const storeyID of selectedStoreyIDs) {
-          const ids = storeyElementMapRef.current.get(storeyID);
-          if (!ids) continue;
-          for (const id of ids) allowedElementIDs.add(id);
-        }
-      }
-      expressIDs = collectPreviewExpressIDs(
-        modelID,
-        LARGE_FILE_PREVIEW_ELEMENT_LIMIT,
-        allowedElementIDs,
-      );
-      const scopeText =
-        selectedStoreyIDs && selectedStoreyIDs.length > 0
-          ? `${selectedStoreyIDs.length} storey`
-          : "all storeys";
-      setRenderModeText(
-        `Fast preview mode (${scopeText}): rendering ${expressIDs.length.toLocaleString()} key elements`,
-      );
-    } else {
-      setRenderModeText(null);
-    }
-    const { object: modelObject, bounds } = await buildModelObject(
-      modelID,
-      nextMaterialPool,
-      expressIDs,
-      (done, total) => {
-        const now = performance.now();
-        if (done !== total && now - lastProgressUpdate < 120) return;
-        lastProgressUpdate = now;
-        setLoadingDetail(`Building geometry ${done}/${total}`);
+  const openModelInWorker = (file: File) => {
+    const worker = workerRef.current;
+    if (!worker) throw new Error("Worker is not ready");
+    const requestId = requestIDRef.current++;
+    return new Promise<{ result: ParseResult; defaultStoreyID: number | null }>(
+      (resolve, reject) => {
+        const onMessage = (event: MessageEvent<WorkerResponse>) => {
+          const data = event.data;
+          if (data.requestId !== requestId) return;
+          if (data.type === "progress") {
+            setLoadingDetail(data.message);
+            return;
+          }
+          if (data.type === "open-complete") {
+            worker.removeEventListener("message", onMessage);
+            resolve({ result: data.result, defaultStoreyID: data.defaultStoreyID });
+            return;
+          }
+          if (data.type === "error") {
+            worker.removeEventListener("message", onMessage);
+            reject(new Error(data.message));
+          }
+        };
+        worker.addEventListener("message", onMessage);
+        worker.postMessage({
+          type: "open-model",
+          requestId,
+          file,
+          largeFileMB: LARGE_FILE_MB,
+        });
       },
     );
+  };
+
+  const buildPreviewFromWorker = (
+    storeyIds: number[] | null,
+    fullModel: boolean,
+  ) => {
+    const worker = workerRef.current;
+    if (!worker) throw new Error("Worker is not ready");
+    const requestId = requestIDRef.current++;
+    return new Promise<{
+      geometries: Map<number, WorkerGeometryPayload>;
+      placements: WorkerPlacementPayload[];
+    }>((resolve, reject) => {
+      const geometries = new Map<number, WorkerGeometryPayload>();
+      const placements: WorkerPlacementPayload[] = [];
+      const onMessage = (event: MessageEvent<WorkerResponse>) => {
+        const data = event.data;
+        if (data.requestId !== requestId) return;
+        if (data.type === "progress") {
+          setLoadingDetail(data.message);
+          return;
+        }
+        if (data.type === "preview-batch") {
+          for (const geometry of data.geometries) {
+            geometries.set(geometry.geometryId, geometry);
+          }
+          placements.push(...data.placements);
+          return;
+        }
+        if (data.type === "preview-complete") {
+          worker.removeEventListener("message", onMessage);
+          resolve({ geometries, placements });
+          return;
+        }
+        if (data.type === "error") {
+          worker.removeEventListener("message", onMessage);
+          reject(new Error(data.message));
+        }
+      };
+      worker.addEventListener("message", onMessage);
+      worker.postMessage({
+        type: "build-preview",
+        requestId,
+        storeyIds,
+        limit: LARGE_FILE_PREVIEW_ELEMENT_LIMIT,
+        fullModel,
+      });
+    });
+  };
+
+  const applyPreviewToViewport = (
+    geometries: Map<number, WorkerGeometryPayload>,
+    placements: WorkerPlacementPayload[],
+  ) => {
+    if (!sceneRef.current || !cameraRef.current || !controlsRef.current) {
+      throw new Error("Preview viewport is not ready");
+    }
+    const nextPool = new Map<string, THREE.Material>();
+    const { object, bounds } = buildModelFromPayload(geometries, placements, nextPool);
 
     if (activeModelRef.current) {
       sceneRef.current.remove(activeModelRef.current);
       disposeObject3D(activeModelRef.current);
     }
     disposeMaterialPool(activeMaterialPoolRef.current);
-
-    activeMaterialPoolRef.current = nextMaterialPool;
-    activeModelRef.current = modelObject;
-    sceneRef.current.add(modelObject);
+    activeMaterialPoolRef.current = nextPool;
+    activeModelRef.current = object;
+    sceneRef.current.add(object);
 
     const center = bounds.getCenter(new THREE.Vector3());
     const size = bounds.getSize(new THREE.Vector3()).length() || 10;
     const fitDistance = size * 0.7;
-
     cameraRef.current.position.set(
       center.x + fitDistance,
       center.y + fitDistance * 0.6,
@@ -621,63 +442,38 @@ export default function App() {
     requestRenderRef.current();
   };
 
-  const resetPreviousModel = () => {
-    if (activeModelIDRef.current !== null) {
-      ifcApi.CloseModel(activeModelIDRef.current);
-      activeModelIDRef.current = null;
-    }
-    if (activeModelRef.current && sceneRef.current) {
-      sceneRef.current.remove(activeModelRef.current);
-      disposeObject3D(activeModelRef.current);
-      activeModelRef.current = null;
-    }
-    disposeMaterialPool(activeMaterialPoolRef.current);
-    storeyElementMapRef.current = null;
-  };
-
-  const title = useMemo(() => {
-    if (loading) return "Parsing IFC...";
-    if (result) return "IFC parsed successfully";
-    return "Upload IFC file";
-  }, [loading, result]);
-
   const handlePickFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
-    let openedModelID: number | null = null;
-
     setLoading(true);
     setError(null);
     setResult(null);
     setRenderModeText(null);
     setSelectedStoreyValue("all");
-    setLoadingDetail("Reading IFC bytes...");
+    setFullModelMode(false);
+    setLoadingDetail("Preparing worker...");
+    resetViewportModel();
+    workerRef.current?.postMessage({ type: "dispose-model" });
 
     try {
-      resetPreviousModel();
-      setLoadingDetail("Parsing IFC structure...");
-      const { modelID, result: nextResult } = await parseModelStats(file);
-      openedModelID = modelID;
-      const isLargeFile = nextResult.fileSizeMBValue >= LARGE_FILE_MB;
-      const defaultStoreys = isLargeFile
-        ? nextResult.storeys
-            .slice(0, DEFAULT_LARGE_FILE_STOREY_COUNT)
-            .map((item) => item.id)
-        : null;
-      if (defaultStoreys && defaultStoreys.length > 0) {
-        setSelectedStoreyValue(String(defaultStoreys[0]));
-      }
-      setLoadingDetail("Building preview geometry...");
-      await loadIfcToViewport(modelID, nextResult.fileSizeMBValue, defaultStoreys);
-      activeModelIDRef.current = modelID;
-      setResult(nextResult);
+      const opened = await openModelInWorker(file);
+      setResult(opened.result);
+
+      const defaultStoreyIds =
+        opened.defaultStoreyID !== null ? [opened.defaultStoreyID] : null;
+      if (defaultStoreyIds) setSelectedStoreyValue(String(defaultStoreyIds[0]));
+
+      const previewData = await buildPreviewFromWorker(defaultStoreyIds, false);
+      applyPreviewToViewport(previewData.geometries, previewData.placements);
+      const scopeText = defaultStoreyIds ? "1 storey" : "all storeys";
+      const modeLabel = "Fast";
+      setRenderModeText(
+        `${modeLabel} mode (${scopeText}): ${previewData.placements.length.toLocaleString()} placements`,
+      );
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : "Failed to parse IFC file";
+        err instanceof Error ? err.message : "Failed to load IFC model";
       setError(message);
-      if (openedModelID !== null) {
-        ifcApi.CloseModel(openedModelID);
-      }
     } finally {
       setLoading(false);
       setLoadingDetail(null);
@@ -689,17 +485,22 @@ export default function App() {
   ) => {
     const value = event.target.value;
     setSelectedStoreyValue(value);
-    if (!result || activeModelIDRef.current === null) return;
+    if (!result) return;
 
     const selectedStoreyIDs = value === "all" ? null : [Number(value)];
     setLoading(true);
     setError(null);
-    setLoadingDetail("Reloading selected storey...");
+    setLoadingDetail("Rebuilding preview for selected storey...");
     try {
-      await loadIfcToViewport(
-        activeModelIDRef.current,
-        result.fileSizeMBValue,
+      const previewData = await buildPreviewFromWorker(
         selectedStoreyIDs,
+        fullModelMode,
+      );
+      applyPreviewToViewport(previewData.geometries, previewData.placements);
+      const scopeText = selectedStoreyIDs ? "1 storey" : "all storeys";
+      const modeLabel = fullModelMode ? "Full" : "Fast";
+      setRenderModeText(
+        `${modeLabel} mode (${scopeText}): ${previewData.placements.length.toLocaleString()} placements`,
       );
     } catch (err) {
       const message =
@@ -711,14 +512,42 @@ export default function App() {
     }
   };
 
-  return (
-    <main className="page">
-      <section className="card">
-        <h1>IFC Preview MVP</h1>
-        <p className="subtitle">{loadingDetail ?? title}</p>
+  const handleModeChange = async (fullModel: boolean) => {
+    setFullModelMode(fullModel);
+    if (!result) return;
 
-        <label className="picker">
-          <span>Select an IFC file</span>
+    const selectedStoreyIDs =
+      selectedStoreyValue === "all" ? null : [Number(selectedStoreyValue)];
+    setLoading(true);
+    setError(null);
+    setLoadingDetail(
+      fullModel
+        ? "Rebuilding preview in full model mode..."
+        : "Rebuilding preview in fast mode...",
+    );
+    try {
+      const previewData = await buildPreviewFromWorker(selectedStoreyIDs, fullModel);
+      applyPreviewToViewport(previewData.geometries, previewData.placements);
+      const scopeText = selectedStoreyIDs ? "1 storey" : "all storeys";
+      const modeLabel = fullModel ? "Full" : "Fast";
+      setRenderModeText(
+        `${modeLabel} mode (${scopeText}): ${previewData.placements.length.toLocaleString()} placements`,
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Failed to rebuild preview mode";
+      setError(message);
+    } finally {
+      setLoading(false);
+      setLoadingDetail(null);
+    }
+  };
+
+  return (
+    <main className="page page-3d">
+      <div ref={previewRef} className="preview preview-fullscreen" />
+      <section className="floating-panel floating-panel-compact">
+        <label className="picker picker-inline">
           <input
             type="file"
             accept=".ifc,application/octet-stream"
@@ -728,8 +557,7 @@ export default function App() {
         </label>
 
         {result && result.fileSizeMBValue >= LARGE_FILE_MB && result.storeys.length > 0 ? (
-          <label className="picker">
-            <span>Preview storey (large file)</span>
+          <label className="picker picker-inline">
             <select
               value={selectedStoreyValue}
               onChange={handleStoreyFilterChange}
@@ -744,39 +572,19 @@ export default function App() {
             </select>
           </label>
         ) : null}
+        <label className="inline-option">
+          <input
+            type="checkbox"
+            checked={fullModelMode}
+            onChange={(event) => void handleModeChange(event.target.checked)}
+            disabled={loading || !result}
+          />
+          <span>Full model mode</span>
+        </label>
 
-        <div ref={previewRef} className="preview" />
-
-        {error ? <p className="error">{error}</p> : null}
-
-        {result ? (
-          <div className="result">
-            <p>
-              <strong>File:</strong> {result.fileName} ({result.fileSizeMB} MB)
-            </p>
-            <p>
-              <strong>Total entities:</strong> {result.totalEntitiesText}
-            </p>
-            <p>
-              <strong>Project:</strong> {result.projectName ?? "Unknown"}
-            </p>
-            <p>
-              <strong>Building storeys:</strong> {result.storeyNames.length}
-            </p>
-            {result.storeyNames.length > 0 ? (
-              <ul>
-                {result.storeyNames.map((name, index) => (
-                  <li key={`${name}-${index}`}>{name}</li>
-                ))}
-              </ul>
-            ) : null}
-            {renderModeText ? (
-              <p>
-                <strong>Render mode:</strong> {renderModeText}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
+        {loadingDetail ? <p className="inline-note">{loadingDetail}</p> : null}
+        {renderModeText ? <p className="inline-note">{renderModeText}</p> : null}
+        {error ? <p className="error inline-note">{error}</p> : null}
       </section>
     </main>
   );
