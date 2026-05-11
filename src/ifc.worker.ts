@@ -13,12 +13,15 @@ import {
   IFCRELCONTAINEDINSPATIALSTRUCTURE,
   IFCROOF,
   IFCSLAB,
+  IFCSPACE,
   IFCSTAIR,
   IFCWALL,
   IFCWALLSTANDARDCASE,
   IFCWINDOW,
+  IFCOPENINGELEMENT,
   IfcAPI,
   type IfcLineObject,
+  IFCRAILING,
 } from "web-ifc";
 
 type Storey = { id: number; name: string };
@@ -83,15 +86,21 @@ const PREVIEW_GEOMETRY_TYPES = [
   IFCMEMBER,
   IFCPLATE,
   IFCBUILDINGELEMENTPROXY,
+  IFCRAILING
 ];
 
 const api = new IfcAPI();
-const wasmPath = "/75/";
+const wasmPath = "/wasm/";
 let initialized = false;
 let modelID: number | null = null;
 let currentFile: File | null = null;
 let storeyElementMap = new Map<number, Set<number>>();
 const geometryCache = new Map<number, GeometryPayload>();
+
+const EXCLUDED_FULL_MODE_TYPES = new Set<number>([
+  IFCSPACE,
+  IFCOPENINGELEMENT,
+]);
 
 function postMessageWithRequest(requestId: number, payload: Record<string, unknown>) {
   self.postMessage({ requestId, ...payload });
@@ -158,13 +167,36 @@ function collectPreviewExpressIDs(
   allowedElementIDs?: Set<number>,
 ) {
   if (fullModel) {
-    if (allowedElementIDs && allowedElementIDs.size > 0) {
-      return Array.from(allowedElementIDs);
+    const candidateIDs =
+      allowedElementIDs && allowedElementIDs.size > 0
+        ? Array.from(allowedElementIDs)
+        : (() => {
+            // Prefer spatially contained elements to avoid non-building context objects.
+            const contained = new Set<number>();
+            for (const ids of storeyElementMap.values()) {
+              for (const id of ids) contained.add(id);
+            }
+            if (contained.size > 0) return Array.from(contained);
+
+            // Fallback when spatial relationships are missing in IFC.
+            const maxExpressID = api.GetMaxExpressID(inputModelID);
+            const all: number[] = [];
+            for (let id = 1; id <= maxExpressID; id += 1) all.push(id);
+            return all;
+          })();
+
+    const filtered = candidateIDs.filter((id) => {
+      try {
+        const type = api.GetLineType(inputModelID, id);
+        return !EXCLUDED_FULL_MODE_TYPES.has(type);
+      } catch {
+        return false;
+      }
+    });
+    if (filtered.length > 0) {
+      return filtered;
     }
-    const maxExpressID = api.GetMaxExpressID(inputModelID);
-    const selected: number[] = [];
-    for (let id = 1; id <= maxExpressID; id += 1) selected.push(id);
-    return selected;
+    return candidateIDs;
   }
 
   const selected: number[] = [];

@@ -122,15 +122,18 @@ select {
   position: fixed;
   top: 84px;
   left: 16px;
-  right: 16px;
+  right: auto;
   z-index: 20;
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 10px 14px;
-  width: min(1120px, calc(100vw - 32px));
+  flex-direction: column;
+  align-items: stretch;
+  flex-wrap: nowrap;
+  gap: 10px;
+  width: min(380px, calc(100vw - 32px));
   max-height: calc(100vh - 100px);
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overflow-wrap: break-word;
   padding: 14px;
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.66);
@@ -140,12 +143,8 @@ select {
 }
 
 .floating-panel-compact {
-  flex-wrap: nowrap;
-  align-items: center;
+  align-items: stretch;
   gap: 10px;
-  white-space: nowrap;
-  overflow-x: auto;
-  overflow-y: hidden;
 }
 
 .floating-panel h1,
@@ -154,14 +153,28 @@ select {
 }
 
 .floating-panel .picker {
-  min-width: 240px;
-  max-width: 340px;
+  min-width: 0;
+  width: 100%;
+  max-width: none;
   margin-bottom: 0;
 }
 
 .floating-panel .picker-inline {
   min-width: 0;
   max-width: none;
+}
+
+.floating-panel .picker input[type="text"],
+.floating-panel .picker input[type="number"],
+.floating-panel .picker input[type="file"],
+.floating-panel .picker select {
+  width: 100%;
+  min-width: 0;
+}
+
+.floating-panel .inline-option {
+  align-items: flex-start;
+  white-space: normal;
 }
 
 .floating-panel .inline-option,
@@ -171,10 +184,25 @@ select {
   margin: 0;
 }
 
+.floating-panel .action {
+  width: 100%;
+}
+
+.tiles-debug-panel-hidden {
+  display: none;
+}
+
 .inline-note {
   margin: 0;
   font-size: 13px;
   color: #334155;
+}
+
+.metrics ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 11px;
+  color: #475569;
 }
 
 .floating-panel .result {
@@ -224,8 +252,8 @@ select {
   .floating-panel {
     top: 74px;
     left: 10px;
-    right: 10px;
-    width: calc(100vw - 20px);
+    right: auto;
+    width: min(380px, calc(100vw - 20px));
     max-height: calc(100vh - 86px);
   }
 }

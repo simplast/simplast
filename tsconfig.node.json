@@ -2,6 +2,7 @@
   "compilerOptions": {
     "composite": true,
     "noEmit": true,
+    "types": ["node"],
     "tsBuildInfoFile": "./node_modules/.cache/tsbuildinfo/node.tsbuildinfo",
     "skipLibCheck": true,
     "module": "ESNext",

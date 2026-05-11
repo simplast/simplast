@@ -249,6 +249,7 @@ export default function App() {
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = false;
+    controls.zoomToCursor = true;
     controls.target.set(0, 2, 0);
 
     scene.add(new THREE.AmbientLight(0xffffff, 0.8));
