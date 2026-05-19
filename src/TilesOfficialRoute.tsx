@@ -3,20 +3,19 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { KTX2Loader } from "three/examples/jsm/loaders/KTX2Loader.js";
-import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
-import { TilesRenderer } from "3d-tiles-renderer";
 import {
   DebugTilesPlugin,
-  GLTFExtensionsPlugin,
   ImplicitTilingPlugin,
-} from "3d-tiles-renderer/plugins";
-import type { Tile } from "3d-tiles-renderer/core";
+  TilesRenderer,
+  type Tile,
+} from "3d-tiles-renderer";
+import { setDefaultCameraView, updateCameraClipPlanes } from "./tiles/camera";
+import { DEBUG_COLOR_MODES } from "./tiles/debugColorModes";
+import { attachMainCamera } from "./tiles/createTilesRenderer";
+import { configureTilesLoadingManager } from "./tiles/gltfLoaderSetup";
 
-/** Runtime map; `.d.ts` models `ColorMode` as an empty enum. */
-const debugColorModes = DebugTilesPlugin.ColorModes as unknown as Record<string, number>;
-
-const THREE_PKG_VERSION = "0.184.0";
+const THREE_PKG_VERSION = "0.160.0";
 const DRACO_DECODER_BASE = `https://unpkg.com/three@${THREE_PKG_VERSION}/examples/jsm/libs/draco/gltf/`;
 const KTX2_BASIS_BASE = `https://unpkg.com/three@${THREE_PKG_VERSION}/examples/jsm/libs/basis/`;
 
@@ -63,18 +62,6 @@ function hasRegionBounds(root: Tile | null): boolean {
   return Boolean(bv.region);
 }
 
-/** Couple near/far to orbit distance so tight dolly-in does not hit minDistance-style clipping. */
-function updateCameraClipPlanes(camera: THREE.PerspectiveCamera, controls: OrbitControls) {
-  const distance = camera.position.distanceTo(controls.target);
-  const desiredNear = THREE.MathUtils.clamp(distance * 0.065, 0.0008, 2.5);
-  const desiredFar = THREE.MathUtils.clamp(Math.max(400, distance * 180), 400, 100000);
-  if (Math.abs(camera.near - desiredNear) > 1e-6 || Math.abs(camera.far - desiredFar) > 0.5) {
-    camera.near = desiredNear;
-    camera.far = desiredFar;
-    camera.updateProjectionMatrix();
-  }
-}
-
 export default function TilesOfficialRoute() {
   const previewRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -106,8 +93,8 @@ export default function TilesOfficialRoute() {
   const [displayBoxBounds, setDisplayBoxBounds] = useState(false);
   const [displaySphereBounds, setDisplaySphereBounds] = useState(false);
   const [displayRegionBounds, setDisplayRegionBounds] = useState(false);
-  const [colorMode, setColorMode] = useState(debugColorModes.NONE);
-  const [boundsColorMode, setBoundsColorMode] = useState(debugColorModes.NONE);
+  const [colorMode, setColorMode] = useState(DEBUG_COLOR_MODES.NONE);
+  const [boundsColorMode, setBoundsColorMode] = useState(DEBUG_COLOR_MODES.NONE);
   const [unlit, setUnlit] = useState(false);
   const [orthographic, setOrthographic] = useState(false);
   const [enableUpdate, setEnableUpdate] = useState(true);
@@ -229,7 +216,7 @@ export default function TilesOfficialRoute() {
     controls.zoomToCursor = true;
     controls.minDistance = 0;
     controls.maxDistance = 50000;
-    controls.target.set(0, 0, 0);
+    setDefaultCameraView(camera, controls);
 
     const offsetParent = new THREE.Group();
     const geospatialRotationParent = new THREE.Group();
@@ -290,14 +277,11 @@ export default function TilesOfficialRoute() {
 
         const plugin = getDebugPlugin(tiles);
         if (plugin) {
-          plugin.enabled = p.enableDebug;
-          plugin.displayBoxBounds = p.displayBoxBounds;
-          plugin.displayParentBounds = p.displayParentBounds;
-          plugin.displaySphereBounds = p.displaySphereBounds;
-          plugin.displayRegionBounds = p.displayRegionBounds;
-          plugin.colorMode = p.colorMode;
-          plugin.boundsColorMode = p.boundsColorMode;
-          plugin.unlit = p.unlit;
+          const debugOn = p.enableDebug;
+          plugin.displayBoxBounds = debugOn && p.displayBoxBounds;
+          plugin.displaySphereBounds = debugOn && p.displaySphereBounds;
+          plugin.displayRegionBounds = debugOn && p.displayRegionBounds;
+          plugin.colorMode = debugOn ? p.colorMode : DEBUG_COLOR_MODES.NONE;
         }
 
         if (p.orthographic) {
@@ -310,7 +294,7 @@ export default function TilesOfficialRoute() {
           tiles.setResolutionFromRenderer(camera, renderer);
         }
 
-        const root = tiles.root;
+        const root = tiles.root as Tile | null;
         if (root && hasRegionBounds(root)) {
           tiles.getOrientedBoundingBox(boxRef.current, geoParent.matrix);
           geoParent.matrix.decompose(geoParent.position, geoParent.quaternion, geoParent.scale);
@@ -343,13 +327,8 @@ export default function TilesOfficialRoute() {
           tiles.update();
         }
 
-        const fitSphere = sphereRef.current;
-        if (needsFitRef.current && tiles.getBoundingSphere(fitSphere)) {
-          const r = Math.max(1, fitSphere.radius);
-          const distance = Math.max(8, r * 2.4);
-          camera.position.set(distance, distance * 0.45, distance);
-          controls?.target.set(0, 0, 0);
-          controls?.update();
+        if (needsFitRef.current && controls) {
+          setDefaultCameraView(camera, controls);
           needsFitRef.current = false;
         }
       }
@@ -426,41 +405,27 @@ export default function TilesOfficialRoute() {
       ktxLoaderRef.current = ktx2loader;
 
       const tiles = new TilesRenderer(tilesetPath);
+      configureTilesLoadingManager(tiles.manager);
       tiles.registerPlugin(new ImplicitTilingPlugin());
-      tiles.registerPlugin(
-        new GLTFExtensionsPlugin({
-          rtc: true,
-          // dracoLoader,
-          // ktxLoader: ktx2loader,
-          meshoptDecoder: MeshoptDecoder,
-        }),
-      );
+      tiles.errorTarget = errorTarget;
+      tiles.maxDepth = maxDepth;
       tiles.fetchOptions = { ...tiles.fetchOptions, mode: "cors" };
+      const lru = tiles.lruCache as unknown as { maxSize?: number };
+      if (lru) lru.maxSize = Math.min(Number(lru.maxSize ?? 400), 400);
+      attachMainCamera(tiles, cameraRef.current, rendererRef.current);
 
       geospatialRotationParentRef.current.add(tiles.group);
 
       const debugPlugin = new DebugTilesPlugin();
       tiles.registerPlugin(debugPlugin);
-      debugPlugin.customColorCallback = (tile: Tile, object: THREE.Object3D) => {
-        const depthIsEven = tile.internal.depth % 2 === 0;
-        const hex = depthIsEven ? 0xff0000 : 0xffffff;
-        object.traverse((c) => {
-          const mesh = c as THREE.Mesh;
-          if (mesh.isMesh && mesh.material) {
-            const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-            for (const m of materials) {
-              const mat = m as THREE.Material & { color?: THREE.Color };
-              if (mat.color) mat.color.setHex(hex);
-            }
-          }
-        });
+      debugPlugin.customColorCallback = (tile: Tile, target: THREE.Color) => {
+        const depth = (tile as Tile & { internal?: { depth?: number } }).internal?.depth ?? 0;
+        target.setHex(depth % 2 === 0 ? 0xff0000 : 0xffffff);
       };
 
-      tiles.addEventListener("load-root-tileset", () => {
-        needsFitRef.current = true;
-      });
       tiles.addEventListener("tiles-load-start", () => {
         setStatus("Streaming visible tiles...");
+        needsFitRef.current = true;
       });
       tiles.addEventListener("tiles-load-end", () => {
         setStatus("Tiles ready.");
@@ -478,7 +443,7 @@ export default function TilesOfficialRoute() {
   };
 
   const colorModeOptions = useMemo(
-    () => Object.entries(debugColorModes).filter(([, v]) => typeof v === "number") as [string, number][],
+    () => Object.entries(DEBUG_COLOR_MODES).filter(([, v]) => typeof v === "number") as [string, number][],
     [],
   );
 

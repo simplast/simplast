@@ -14,11 +14,11 @@
   },
   "type": "module",
   "dependencies": {
-    "3d-tiles-renderer": "^0.4.24",
+    "3d-tiles-renderer": "0.3.40",
     "react": "^19.2.5",
     "react-dom": "^19.2.5",
     "react-router-dom": "^7.15.0",
-    "three": "^0.184.0",
+    "three": "0.160.0",
     "web-ifc": "^0.0.77"
   },
   "devDependencies": {
@@ -26,7 +26,7 @@
     "@types/node": "^25.6.2",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
-    "@types/three": "0.184.0",
+    "@types/three": "0.160.0",
     "@vitejs/plugin-react": "^6.0.1",
     "eslint": "^10.2.1",
     "eslint-plugin-react-hooks": "^7.1.1",
